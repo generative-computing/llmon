@@ -12,7 +12,10 @@ requirement, result. Only args are numbered: data part j is arg<|:|>j when the b
 names it with <|open_parm|>j<|close_parm|>; every other input (unnamed data, the tool call, tool
 responses) is context.
 `test_v2_is_v1_rewritten` holds v2 to exactly that rewrite of v1, on the golden cases and on
-random conversations; v1 itself is held to the template by test_chat_render.py.
+random conversations; v1 itself is held to the template by test_chat_render.py. Tool fields are
+the exception: v2 writes a tool as its JSON object (list items numbered <|:|>i, empty values
+<|self_close|>), not v1's flattening, so the rewrite masks them and `test_v2_tool_fields_*`
+hold them to the tool's JSON instead.
 """
 
 import json
@@ -48,6 +51,8 @@ def _split_doc_tool_blocks(text):
         out.append(text[i:m.start()])
         tag, id_ = m.groups()
         p, field = m.end(), f"<|open|>{tag}<|.|>"
+        if tag == "tool":
+            out.append(_TOOL_MASK.format(id_))                    # see _mask_tool_fields
         while not text.startswith("<|open_end|>", p):            # the wrapper's own closer
             assert text.startswith(field, p), text[p:p + 60]
             c, sc = text.find("<|close|>", p), text.find("<|self_close|>", p)
@@ -55,15 +60,21 @@ def _split_doc_tool_blocks(text):
                    else text.find("<|open_end|>", c) + len("<|open_end|>"))
             path = text[p + len(field):end]
             p = end
-            # v2 flattens message-level tools like request-level ones: no root `type` field and
-            # no `function` path segment (v1 kept both there).
-            if tag == "tool" and path.startswith("type<|close|>"):
-                continue
-            if tag == "tool" and path.startswith("function<|.|>"):
-                path = path[len("function<|.|>"):]
-            out.append(f"<|open|>{tag}<|:|>{id_}<|.|>" + path)
+            if tag == "doc":
+                out.append(f"<|open|>{tag}<|:|>{id_}<|.|>" + path)
         i = p + len("<|open_end|>")
     return "".join(out) + text[i:]
+
+
+_TOOL_MASK = "<TOOL {}>"
+_V2_TOOL_FIELD_RE = re.compile(r"<\|open\|>tool<\|:\|>(.{2})<\|\.\|>((?:(?!<\|close\|>|<\|self_close\|>).)*)"
+                               r"(?:<\|self_close\|>|<\|close\|>(.*?)<\|open_end\|>)", re.S)
+
+
+def _mask_tool_fields(text):
+    """A v2 render with each tool's field blocks replaced by one _TOOL_MASK."""
+    text = _V2_TOOL_FIELD_RE.sub(lambda m: _TOOL_MASK.format(m.group(1)), text)
+    return re.sub(r"(<TOOL (.{2})>)(?:<TOOL \2>)+", r"\1", text)
 
 
 def v1_to_v2(text):
@@ -165,7 +176,7 @@ def test_v2_is_v1_rewritten(case):
                      rng=random.Random(seed))
     v2 = render_chat(msgs, docs, tools, add_generation_prompt=gen, eos_token=eos,
                      rng=random.Random(seed), version=2)
-    assert v2 == v1_to_v2(v1)
+    assert _mask_tool_fields(v2) == v1_to_v2(v1)
     assert not _V1_DECL_RE.search(v2)
     assert not _V1_DOCTOOL_RE.search(v2)                       # no doc / tool wrapper blocks
     assert "<|open|>exec<|.|>" not in v2                       # no v1 exec wrapper pointers
@@ -261,7 +272,7 @@ def test_v2_split_matches_v1_split(seed):
     p1, t1 = split_prompt_target(v1)
     p2, t2 = split_prompt_target(v2, version=2)
     assert t2 == t1
-    assert p2 == v1_to_v2(p1)
+    assert _mask_tool_fields(p2) == v1_to_v2(p1)
 
 
 def test_v2_split_needs_final_assistant_turn():
@@ -360,9 +371,10 @@ def test_v2_tool_example():
     assert out == (
         "<|open|>tool<|:|>ãç<|.|>name<|close|>reverse_words<|open_end|>"
         "<|open|>tool<|:|>ãç<|.|>description<|close|>Reverses the order of words in a sentence<|open_end|>"
-        "<|open|>tool<|:|>ãç<|.|>parameters<|.|>required<|close|>sentence<|open_end|>"
-        "<|open|>tool<|:|>ãç<|.|>parameters<|.|>sentence<|.|>type<|close|>string<|open_end|>"
-        "<|open|>tool<|:|>ãç<|.|>parameters<|.|>sentence<|.|>description<|close|>The input sentence<|open_end|>"
+        "<|open|>tool<|:|>ãç<|.|>parameters<|.|>type<|close|>object<|open_end|>"
+        "<|open|>tool<|:|>ãç<|.|>parameters<|.|>required<|:|>0<|close|>sentence<|open_end|>"
+        "<|open|>tool<|:|>ãç<|.|>parameters<|.|>properties<|.|>sentence<|.|>type<|close|>string<|open_end|>"
+        "<|open|>tool<|:|>ãç<|.|>parameters<|.|>properties<|.|>sentence<|.|>description<|close|>The input sentence<|open_end|>"
         "<|open|><|:|>¦Ä<|close|>Reverse the words: Hello world<|open_end|>"
         "<|open|>exec<|:|>óð<|.|>tool<|close|><|open_ref|>tool<|:|>ãç<|close_ref|><|open_end|>"
         "<|open|>exec<|:|>óð<|.|>instruction<|close|><|open_ref|><|:|>¦Ä<|close_ref|><|open_end|>"
@@ -376,6 +388,108 @@ def test_v2_tool_example():
         "<|open|>exec<|:|>ý¾<|.|>instruction<|close|><|open_ref|><|:|>¦Ä<|close_ref|><|open_end|>"
         "<|open|>exec<|:|>ý¾<|.|>result<|close|><|open_ref|><|:|>ò³<|close_ref|><|open_end|>"
         "<|open|><|:|>ò³<|close|>")
+
+
+_EMPTY = object()                                              # a <|self_close|> field
+
+
+def _as_rendered(value):
+    """A tool's JSON as v2 writes it: the OpenAI wrapper dropped, a string `parameters` schema
+    parsed, scalars as their text, and "" / {} / [] as _EMPTY."""
+    def leaf(v):
+        if isinstance(v, dict):
+            return {str(k): leaf(x) for k, x in v.items()} or _EMPTY
+        if isinstance(v, (list, tuple)):
+            return [leaf(x) for x in v] or _EMPTY
+        if isinstance(v, str):
+            return v or _EMPTY
+        return json.dumps(v) if v is None or isinstance(v, (bool, int, float)) else str(v)
+    tool = {k: v for k, v in value.items() if k not in ("exec", "llmon_id")}
+    if isinstance(tool.get("function"), dict):
+        tool = {**{k: v for k, v in tool.items() if k not in ("type", "function")}, **tool["function"]}
+    if isinstance(tool.get("parameters"), str):
+        try:
+            schema = json.loads(tool["parameters"])
+        except ValueError:
+            schema = None
+        if isinstance(schema, dict):
+            tool["parameters"] = schema
+    return leaf(tool)
+
+
+def _decode_tools(text):
+    """{tool id: its JSON} rebuilt from a v2 render's tool field blocks alone."""
+    tools = {}
+    for m in _V2_TOOL_FIELD_RE.finditer(text):
+        steps = re.findall(r"(<\|\.\|>|<\|:\|>)?((?:(?!<\|\.\|>|<\|:\|>).)+)", "<|.|>" + m.group(2))
+        node, key = tools, m.group(1)
+        for sep, name in steps:
+            child = [] if sep == "<|:|>" else {}
+            if isinstance(node, list):
+                assert key == len(node) or key == len(node) - 1, (key, len(node))   # items in order
+                if key == len(node):
+                    node.append(child)
+                node, key = node[key], int(name) if sep == "<|:|>" else name
+            else:
+                node, key = node.setdefault(key, child), int(name) if sep == "<|:|>" else name
+            assert isinstance(node, list) == (sep == "<|:|>"), m.group(0)
+        value = _EMPTY if m.group(3) is None else m.group(3)
+        if isinstance(node, list):
+            assert key == len(node), m.group(0)
+            node.append(value)
+        else:
+            assert key not in node, m.group(0)                  # a leaf is written once
+            node[key] = value
+    return tools
+
+
+def _given_tools(msgs, tools):
+    return list(tools or []) + [t for m in msgs if m.get("role") == "user" for t in m.get("tools") or []]
+
+
+@pytest.mark.parametrize("case", list(_cases()), ids=lambda c: c[0])
+def test_v2_tool_fields_are_the_tools_json(case):
+    """Every tool's field blocks, decoded on their own, give back exactly that tool's JSON."""
+    _, msgs, docs, tools, gen, eos, seed = case
+    out = render_chat(msgs, docs, tools, add_generation_prompt=gen, eos_token=eos,
+                      rng=random.Random(seed), version=2)
+    decoded = _decode_tools(out)
+    assert list(decoded.values()) == [_as_rendered(t) for t in _given_tools(msgs, tools)]
+
+
+def test_v2_tool_fields_edge_cases():
+    """String schemas are parsed; lists are numbered; empty values self-close; property names
+    that look like keywords (`type`, `function`) stay in the path; a non-JSON schema string is
+    kept as one field."""
+    def fields(tool):
+        out = render_chat([{"role": "user", "content": "q", "llmon_id": "¢¢"}], tools=[tool],
+                          version=2)
+        return out[:out.index("<|open|><|:|>")].split("<|open|>")[1:]
+    schema = {"type": "object", "properties": {}, "required": []}
+    assert fields({"name": "hi", "parameters": json.dumps(schema), "llmon_id": "¡¡"}) == \
+        fields({"name": "hi", "parameters": schema, "llmon_id": "¡¡"}) == [
+        "tool<|:|>¡¡<|.|>name<|close|>hi<|open_end|>",
+        "tool<|:|>¡¡<|.|>parameters<|.|>type<|close|>object<|open_end|>",
+        "tool<|:|>¡¡<|.|>parameters<|.|>properties<|self_close|>",
+        "tool<|:|>¡¡<|.|>parameters<|.|>required<|self_close|>"]
+    assert fields({"type": "function", "llmon_id": "¡¡", "function": {"name": "f", "description": "", "parameters": {
+        "properties": {"type": {"enum": ["a", "b"]}, "function": {"default": False, "x": None, "n": 3}},
+        "anyOf": [{"required": ["type"]}, [1, 2.5]]}}}) == [
+        "tool<|:|>¡¡<|.|>name<|close|>f<|open_end|>",
+        "tool<|:|>¡¡<|.|>description<|self_close|>",
+        "tool<|:|>¡¡<|.|>parameters<|.|>properties<|.|>type<|.|>enum<|:|>0<|close|>a<|open_end|>",
+        "tool<|:|>¡¡<|.|>parameters<|.|>properties<|.|>type<|.|>enum<|:|>1<|close|>b<|open_end|>",
+        "tool<|:|>¡¡<|.|>parameters<|.|>properties<|.|>function<|.|>default<|close|>false<|open_end|>",
+        "tool<|:|>¡¡<|.|>parameters<|.|>properties<|.|>function<|.|>x<|close|>null<|open_end|>",
+        "tool<|:|>¡¡<|.|>parameters<|.|>properties<|.|>function<|.|>n<|close|>3<|open_end|>",
+        "tool<|:|>¡¡<|.|>parameters<|.|>anyOf<|:|>0<|.|>required<|:|>0<|close|>type<|open_end|>",
+        "tool<|:|>¡¡<|.|>parameters<|.|>anyOf<|:|>1<|:|>0<|close|>1<|open_end|>",
+        "tool<|:|>¡¡<|.|>parameters<|.|>anyOf<|:|>1<|:|>1<|close|>2.5<|open_end|>"]
+    assert fields({"name": "bad", "parameters": "{not json", "llmon_id": "¡¡"})[1] == \
+        "tool<|:|>¡¡<|.|>parameters<|close|>{not json<|open_end|>"
+    for empty in ({}, {"type": "function", "function": {}}):
+        with pytest.raises(ValueError):                         # a tool needs a field to exist
+            render_chat([{"role": "user", "content": "q"}], tools=[empty], version=2)
 
 
 def test_v2_documents():

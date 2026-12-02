@@ -62,7 +62,7 @@ Compared with the chat template:
 
 `render_chat(..., version=2)` renders LLMON v2, a revised format. The default, `version=1`, is the format the released LLMON models were trained on, so render v1 for those models. v2 adds four special tokens (`<|open_ref|>`, `<|close_ref|>`, `<|open_parm|>`, `<|close_parm|>`), which the released models' tokenizers don't have. In v2:
 
-- **Blocks carry no role tag.** A block is declared `<|open|><|:|>ID<|close|>…<|open_end|>`, and its role comes only from the exec that binds it. Documents and tools are the exception: they keep their `doc` or `tool` tag, and each of their fields is its own block carrying the id.
+- **Blocks carry no role tag.** A block is declared `<|open|><|:|>ID<|close|>…<|open_end|>`, and its role comes only from the exec that binds it. Documents and tools are the exception: they keep their `doc` or `tool` tag, and each of their fields is its own block carrying the id. A tool is written as its JSON object, one block per value: list items are numbered (`required<|:|>0`), an empty value (`""`, `{}`, `[]`) is a `<|self_close|>` field, and a `parameters` schema given as a JSON string is parsed first, so it renders like a dict.
 - **An exec is a set of flat pointer blocks** that share an exec id, one per binding, with the target wrapped in `<|open_ref|>…<|close_ref|>`: `<|open|>exec<|:|>EID<|.|>COMPONENT<|close|><|open_ref|><|:|>ID<|close_ref|><|open_end|>`. A reference to a document or a tool keeps its tag, as in `<|open_ref|>doc<|:|>ID<|close_ref|>`.
 - **Components come in a fixed order:** `system`, `tool`, `doc`, `context`, `instruction`, `arg`, `requirement`, then `result`. Only `arg` is numbered: `arg<|:|>N` is the data part that the instruction names with the placeholder `<|open_parm|>N<|close_parm|>` (`parm(N)`). Everything else the exec reads, other than documents and tools, is `context`: data no placeholder names, the tool call, and tool responses.
 - **`split_prompt_target(text, version=2)`** splits a v2 render at its last result block.
@@ -194,7 +194,7 @@ out = render_chat(messages, documents=documents, add_generation_prompt=True, rng
 
 ### Tools: definition, call and result
 
-Tools are flattened to one leaf block per path, each carrying the id (`tool<|:|>ID<|.|>name`, ...), and bound as an unnumbered `tool`. After the tool turn, a continuation exec (with a new id) keeps the turn's bindings and binds the call and the response as `context`.
+A tool is its JSON object, written as one block per value, each carrying the id (`tool<|:|>ID<|.|>name`, `tool<|:|>ID<|.|>parameters<|.|>properties<|.|>sentence<|.|>type`, ...); list items are numbered (`required<|:|>0`) and an empty value (`""`, `{}`, `[]`) is a `<|self_close|>` field. It is bound as an unnumbered `tool`. After the tool turn, a continuation exec (with a new id) keeps the turn's bindings and binds the call and the response as `context`.
 
 ```python
 tools = [{"type": "function", "function": {
@@ -210,9 +210,10 @@ out = render_chat(messages, tools=tools, add_generation_prompt=True, rng=random.
 ```
 <|open|>tool<|:|>ãç<|.|>name<|close|>reverse_words<|open_end|>
 <|open|>tool<|:|>ãç<|.|>description<|close|>Reverses the order of words in a sentence<|open_end|>
-<|open|>tool<|:|>ãç<|.|>parameters<|.|>required<|close|>sentence<|open_end|>
-<|open|>tool<|:|>ãç<|.|>parameters<|.|>sentence<|.|>type<|close|>string<|open_end|>
-<|open|>tool<|:|>ãç<|.|>parameters<|.|>sentence<|.|>description<|close|>The input sentence<|open_end|>
+<|open|>tool<|:|>ãç<|.|>parameters<|.|>type<|close|>object<|open_end|>
+<|open|>tool<|:|>ãç<|.|>parameters<|.|>required<|:|>0<|close|>sentence<|open_end|>
+<|open|>tool<|:|>ãç<|.|>parameters<|.|>properties<|.|>sentence<|.|>type<|close|>string<|open_end|>
+<|open|>tool<|:|>ãç<|.|>parameters<|.|>properties<|.|>sentence<|.|>description<|close|>The input sentence<|open_end|>
 <|open|><|:|>¦Ä<|close|>Reverse the words: Hello world<|open_end|>
 <|open|>exec<|:|>óð<|.|>tool<|close|><|open_ref|>tool<|:|>ãç<|close_ref|><|open_end|>
 <|open|>exec<|:|>óð<|.|>instruction<|close|><|open_ref|><|:|>¦Ä<|close_ref|><|open_end|>

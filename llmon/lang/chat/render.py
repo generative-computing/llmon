@@ -25,9 +25,11 @@ Format versions (`version=`):
     2  blocks carry no role, `<|open|><|:|>ID<|close|>` -- a block's role comes only from the
        exec pointer that binds it -- except documents and tools, which keep their tag and
        declare one block per field, each carrying the id (`doc<|:|>ID<|.|>title`,
-       `tool<|:|>ID<|.|>name`). An exec is not a wrapper block: each binding is its own flat
-       block, named by the exec id, with the referenced id wrapped in <|open_ref|>...<|close_ref|>
-       (tagged for documents and tools) so a reference is never read as a declaration.
+       `tool<|:|>ID<|.|>name`; a tool is written as its JSON object, list items numbered <|:|>i
+       and empty values self-closed). An exec is not a wrapper block: each binding is its own
+       flat block, named by the exec id, with the referenced id wrapped in
+       <|open_ref|>...<|close_ref|> (tagged for documents and tools) so a reference is never read
+       as a declaration.
        Components come in the order system, tool, doc, context, instruction, arg, requirement,
        then the result:
        `<|open|>exec<|:|>EID<|.|>tool<|close|><|open_ref|>tool<|:|>TID<|close_ref|><|open_end|>`
@@ -146,6 +148,43 @@ def _flatten_tool(prefix: str, value: Any, pkey: str = "") -> str:
                 parts.append(_open(prefix) + str(item) + _END)
         return "".join(parts)
     return _open(prefix) + str(value) + _END
+
+
+def _tool_fields_v2(prefix: str, tool: Mapping) -> str:
+    """v2: a tool is its JSON object, one block per leaf, close to the no_composite_tags form of
+    llmon's JSON converter (llmon.lang.json): keys join with <|.|>, list items are numbered <|:|>i,
+    and an empty value is a <|self_close|> field. Unlike the converter, an empty {} or [] is
+    self-closed rather than dropped, and scalars carry no type tags. So
+    {"name": "f", "parameters": {"properties": {}, "required": ["x"]}} becomes
+    tool<|:|>ID<|.|>name, tool<|:|>ID<|.|>parameters<|.|>properties<|self_close|> and
+    tool<|:|>ID<|.|>parameters<|.|>required<|:|>0. Only the OpenAI wrapper
+    {"type": "function", "function": {...}} is dropped, and a `parameters` schema given as a
+    JSON string is parsed, so it is nested like a dict one. Non-string scalars are JSON (true,
+    null, 3); strings are emitted as given. Returns "" for a tool with no fields."""
+    if isinstance(tool.get("function"), Mapping):
+        tool = {**{k: v for k, v in tool.items() if k not in ("type", "function")}, **tool["function"]}
+    if isinstance(tool.get("parameters"), str):
+        try:
+            schema = json.loads(tool["parameters"])
+        except ValueError:
+            schema = None
+        if isinstance(schema, Mapping):
+            tool = {**tool, "parameters": schema}
+    return "".join(_json_leaves(prefix + C.DOT_JOINER_TAG + str(k), v) for k, v in tool.items())
+
+
+def _json_leaves(path: str, value: Any) -> str:
+    if isinstance(value, Mapping):
+        parts = [_json_leaves(path + C.DOT_JOINER_TAG + str(k), v) for k, v in value.items()]
+    elif _is_iterable(value) and not isinstance(value, (str, bytes)):
+        parts = [_json_leaves(path + C.COLON_SEPARATOR_TAG + str(i), v) for i, v in enumerate(value)]
+    elif isinstance(value, str):
+        return _open(path) + value + _END if value else C.OPEN_TAG + path + C.SELF_CLOSE_TAG
+    elif value is None or isinstance(value, (bool, int, float)):
+        return _open(path) + json.dumps(value) + _END
+    else:
+        return _open(path) + str(value) + _END
+    return "".join(parts) if parts else C.OPEN_TAG + path + C.SELF_CLOSE_TAG
 
 
 def _exec_block(exec_id: str, pointers: list[tuple[str, str, int | None]], output_ref: str,
@@ -338,7 +377,7 @@ def render_chat(messages: list[Mapping], documents: list[Mapping] | None = None,
 
     def tool_fields(prefix: str, tool: Mapping) -> str:
         """v2: a tool's leaf blocks, tool<|:|>ID<|.|>path; there is no wrapper block."""
-        s = _flatten_tool(prefix, tool)
+        s = _tool_fields_v2(prefix, tool)
         if not s:
             raise ValueError("a v2 tool needs at least one field: its fields are its declaration")
         return s
